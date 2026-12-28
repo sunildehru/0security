@@ -41,6 +41,10 @@ _KEYWORDS = frozenset({
 _PREFIX_RE = re.compile(r"\b(?:sym\.imp\.|sym\.|imp\.|dbg\.|reloc\.|_imp_)")
 _IDENT_RE = re.compile(r"[A-Za-z_]\w*")
 _CALL_HEAD_RE = re.compile(r"([A-Za-z_][\w.]*)\s*\(")
+_COMMENT_OR_LITERAL_RE = re.compile(
+    r'''/\*.*?\*/|//[^\n]*|'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"''', re.DOTALL
+)
+_STASHED_RE = re.compile(r'"(\d+)"')
 
 
 def normalize_c(code: str) -> str:
@@ -52,6 +56,23 @@ def normalize_c(code: str) -> str:
 def normalize_name(name: str) -> str:
     """Bare callee symbol for a (possibly prefixed) recovered name."""
     return _PREFIX_RE.sub("", name).split(".")[-1]
+
+
+def _statements(body: str) -> tuple[list[str], list[str]]:
+    """Split a body into statements, each on one line. Comments are dropped. String and
+    char literals are swapped for their index (``f("a;b")`` -> ``f("0")``) so a ``;``,
+    comma or bracket in one is not read as syntax. Returns (statements, literals)."""
+    literals: list[str] = []
+
+    def stash(m: re.Match[str]) -> str:
+        if m[0].startswith("/"):
+            return " "
+        literals.append(m[0])
+        return f'"{len(literals) - 1}"'
+
+    code = normalize_c(_COMMENT_OR_LITERAL_RE.sub(stash, body))
+    parts = (" ".join(part.split()) for part in re.split(r"[;{}]", code))
+    return [part for part in parts if part], literals
 
 
 def _split_top_commas(s: str) -> list[str]:
@@ -85,17 +106,19 @@ def _match_args(s: str, open_idx: int) -> tuple[str, int]:
     return s[open_idx + 1:], len(s)
 
 
-def _find_call(expr: str) -> tuple[str, str, int, int] | None:
-    """Leftmost ``name(...)`` in ``expr`` at the top level. Returns
-    (name, inner_args, start, end) or None. Skips control keywords."""
-    for m in _CALL_HEAD_RE.finditer(expr):
+def _find_calls(expr: str) -> list[tuple[str, str, int]]:
+    """Every outermost ``name(...)`` in ``expr``, left to right, as
+    (name, inner_args, start). Skips control keywords."""
+    calls: list[tuple[str, str, int]] = []
+    pos = 0
+    while (m := _CALL_HEAD_RE.search(expr, pos)) is not None:
         name = m.group(1)
-        bare = name.split(".")[-1]
-        if bare in _KEYWORDS:
+        if name.split(".")[-1] in _KEYWORDS:
+            pos = m.end()
             continue
-        inner, end = _match_args(expr, m.end() - 1)
-        return name, inner, m.start(), end
-    return None
+        inner, pos = _match_args(expr, m.end() - 1)
+        calls.append((name, inner, m.start()))
+    return calls
 
 
 def _simple_var(arg: str) -> str | None:
@@ -117,6 +140,7 @@ class _Ctx:
     insts: list[Inst]
     defs: dict[tuple[str, str], int]
     callgraph: dict[str, list[str]]
+    literals: list[str]
     var_def: dict[str, int] = field(default_factory=dict)
 
     def _new(self) -> int:
@@ -127,11 +151,11 @@ class _Ctx:
         arg_ids: list[int] = []
         arg_vars: list[str | None] = []
         for arg in _split_top_commas(inner):
-            sub = _find_call(arg)
-            if sub is not None and sub[2] == 0 and _CALL_HEAD_RE.match(arg):
-                # the argument is itself a call — wire its node as the operand so
-                # the slicer walks into it (``system(getenv("X"))``).
-                arg_ids.append(self.build_call(sub[0], sub[1]))
+            nested = [self.build_call(name, args) for name, args, _ in _find_calls(arg)]
+            if nested:
+                # the argument is a call, or is computed from one — wire its node as the
+                # operand so the slicer walks into it (``system((char *)getenv("X"))``).
+                arg_ids.append(nested[0])
                 arg_vars.append(None)
                 continue
             var = _simple_var(arg)
@@ -145,7 +169,8 @@ class _Ctx:
                 arg_vars.append(var)
             else:
                 cid = self._new()
-                self.insts.append(Inst(id=cid, func=self.func, addr=0, kind=Kind.CONST, text=arg))
+                text = _STASHED_RE.sub(lambda m: self.literals[int(m[1])], arg)
+                self.insts.append(Inst(id=cid, func=self.func, addr=0, kind=Kind.CONST, text=text))
                 arg_ids.append(cid)
                 arg_vars.append(None)
         call_id = self._new()
@@ -204,25 +229,22 @@ def build_il(
     callgraph: dict[str, list[str]] = {}
     counter = counter_start
     for func, body in decompiled.items():
-        ctx = _Ctx(func=func, counter=counter, insts=insts, defs=defs, callgraph=callgraph)
-        for raw in re.split(r"[;\n{}]", normalize_c(body)):
-            stmt = raw.strip()
-            if not stmt or stmt.startswith(("//", "/*", "*", "#")):
-                continue
+        statements, literals = _statements(body)
+        ctx = _Ctx(func, counter, insts, defs, callgraph, literals)
+        for stmt in statements:
             assign = _lhs_var(stmt)
-            top_call = _find_call(stmt)
-            if assign is not None:
-                lhs, rhs = assign
-                rhs_call = _find_call(rhs)
-                if rhs_call is not None:
-                    cid = ctx.build_call(rhs_call[0], rhs_call[1])
-                    ctx.var_def[lhs] = cid
-                    continue
-                rhs_var = _simple_var(rhs)
-                if rhs_var is not None and rhs_var in ctx.var_def:
-                    ctx.var_def[lhs] = ctx.var_def[rhs_var]  # copy propagation
-                    continue
-            if top_call is not None:
-                ctx.build_call(top_call[0], top_call[1])
+            calls = _find_calls(stmt)
+            ids = [ctx.build_call(name, inner) for name, inner, _ in calls]
+            if assign is None:
+                continue
+            lhs, rhs = assign
+            rhs_start = len(stmt) - len(rhs)
+            rhs_ids = [i for i, call in zip(ids, calls, strict=True) if call[2] >= rhs_start]
+            if rhs_ids:
+                ctx.var_def[lhs] = rhs_ids[0]
+                continue
+            rhs_var = _simple_var(rhs)
+            if rhs_var is not None and rhs_var in ctx.var_def:
+                ctx.var_def[lhs] = ctx.var_def[rhs_var]  # copy propagation
         counter = ctx.counter
     return insts, defs, callgraph

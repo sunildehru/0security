@@ -115,6 +115,43 @@ def test_extracted_il_slices_source_to_sink() -> None:
     assert ("read", "strcpy") in pairs
 
 
+@pytest.mark.parametrize(
+    ("stmt", "callee", "args"),
+    [
+        # decompilers wrap long lines, so an argument list can span several
+        ("memcpy(dst,\n       src,len);", "memcpy", ["dst", "src", "len"]),
+        ("strcpy(dst, /* it's a copy; */\n       src);", "strcpy", ["dst", "src"]),
+        # punctuation inside a literal is text
+        ('snprintf(c,64,"cd /; ls %s",s);', "snprintf", ["c", "64", '"cd /; ls %s"', "s"]),
+        ('sprintf(c,"a,(%s",s);', "sprintf", ["c", '"a,(%s"', "s"]),
+        ("put(b,',',n);", "put", ["b", "','", "n"]),
+        # a call behind a cast, and a second call in the same statement
+        ('system((char *)getenv("CMD"));', "system", ["getenv"]),
+        ("if (ready(p) != 0 && system(buf) == 0) {\n}", "system", ["buf"]),
+    ],
+)
+def test_build_il_keeps_every_call_and_argument(stmt: str, callee: str, args: list[str]) -> None:
+    insts, _defs, _ = build_il({"main": stmt})
+    by_id = {i.id: i for i in insts}
+    call = next(i for i in insts if i.kind is Kind.CALL and i.dest == callee)
+    assert [by_id[a].var or by_id[a].text or by_id[a].dest for a in call.args] == args
+
+
+@pytest.mark.parametrize(
+    ("body", "pair"),
+    [
+        ("read(0,&buf,0x1ff);\nstrcpy(&dst,\n       &buf);", ("read", "strcpy")),
+        ('system((char *)getenv("CMD"));', ("getenv", "system")),
+        ('pcVar1 =\n     getenv("CMD");\nsystem(pcVar1);', ("getenv", "system")),
+    ],
+)
+def test_wrapped_and_cast_calls_still_slice(body: str, pair: tuple[str, str]) -> None:
+    insts, defs, _ = build_il({"main": body})
+    adapter = ProgramAdapter(insts, defs, {}, {}, {}, meta=ProgramMeta())
+    findings = scan(adapter, load_model(Path("conf")), insts)
+    assert pair in {(f.source, f.sink) for f in findings}
+
+
 def test_select_explicit_unavailable_is_none(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     # Ghidra pinned but its toolchain absent -> select resolves to None.
     monkeypatch.setenv("ZEROVERSE_BACKEND", "ghidra")
