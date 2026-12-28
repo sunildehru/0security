@@ -3586,7 +3586,7 @@ Write a CycloneDX 1.6 SBOM from the lockfiles in a folder (npm, pnpm, yarn, Carg
 
 The default `builtin` generator reads lockfiles recursively as text. It skips `node_modules`, build output, and hidden folders. It installs and runs nothing.
 
-Supported files include `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `Cargo.lock`, `go.mod`, `poetry.lock`, `uv.lock`, `Pipfile.lock`, pinned `requirements.txt`, `Gemfile.lock`, `composer.lock`, `packages.lock.json`, `gradle.lockfile`, `pubspec.lock`, and `mix.lock`.
+Supported files include `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `Cargo.lock`, `go.mod`, `poetry.lock`, `uv.lock`, `pylock.toml`, `pdm.lock`, `Pipfile.lock`, pinned `requirements.txt`, `Gemfile.lock`, `composer.lock`, `packages.lock.json`, `gradle.lockfile`, `pubspec.lock`, and `mix.lock`.
 
 Components are sorted and deduplicated by package URL. `excluded` means every listing marks the component development-only. With no supported lockfile or unresolved items, the command exits `2`.
 

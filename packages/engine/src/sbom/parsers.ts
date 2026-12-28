@@ -531,21 +531,29 @@ function tomlHeader(code: string): string {
 }
 const TOML_STRING = String.raw`"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:[^"\\\n]|\\.)*"|'[^'\n]*'`;
 const TOML_STRING_PAIR = new RegExp(String.raw`([A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')[ \t]*=[ \t]*(${TOML_STRING})`, "y");
+const TOML_TABLE_KEY = /([A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')[ \t]*=[ \t]*\{/y;
 const TOML_STRING_ALONE = new RegExp(TOML_STRING, "y");
 /**
  * The string-valued keys of each inline table directly inside a TOML array (`[ { name = "x", version = "1" }, ... ]`),
- * read in one pass: strings are skipped as a whole, and keys of nested tables (a dependency's `source`) are not taken.
+ * read in one pass: strings are skipped as a whole, and keys of nested tables (a dependency's `source`) are not taken,
+ * except those of the table named `nested`, as `nested.key`.
  */
-function tomlInlineTables(text: string): Array<Record<string, string>> {
+function tomlInlineTables(text: string, nested?: string): Array<Record<string, string>> {
   const tables: Array<Record<string, string>> = [];
   let current: Record<string, string> | undefined;
   let depth = 0;
+  let prefix = "";   // `nested.` while inside that table
   for (let index = 0; index < text.length; index += 1) {
     const char = text[index]!;
-    if (current && depth === 2 && /[A-Za-z0-9_"'-]/.test(char) && !/[A-Za-z0-9_-]/.test(text[index - 1] ?? "")) {
+    if (current && (depth === 2 || (depth === 3 && prefix)) && /[A-Za-z0-9_"'-]/.test(char) && !/[A-Za-z0-9_-]/.test(text[index - 1] ?? "")) {
       TOML_STRING_PAIR.lastIndex = index;
       const pair = TOML_STRING_PAIR.exec(text);
-      if (pair) { current[tomlKey(pair[1]!)] ??= tomlString(pair[2]!); index = TOML_STRING_PAIR.lastIndex - 1; continue; }
+      if (pair) { current[prefix + tomlKey(pair[1]!)] ??= tomlString(pair[2]!); index = TOML_STRING_PAIR.lastIndex - 1; continue; }
+      if (nested && depth === 2) {
+        TOML_TABLE_KEY.lastIndex = index;
+        const table = TOML_TABLE_KEY.exec(text);
+        if (table && tomlKey(table[1]!) === nested) { prefix = `${nested}.`; depth = 3; index = TOML_TABLE_KEY.lastIndex - 1; continue; }
+      }
     }
     if (char === '"' || char === "'") {
       // A string outside a key (an array of strings, an `extra` list): skip it whole.
@@ -554,9 +562,40 @@ function tomlInlineTables(text: string): Array<Record<string, string>> {
       continue;
     }
     if (char === "[" || char === "{") { depth += 1; if (char === "{" && depth === 2) { current = {}; tables.push(current); } continue; }
-    if (char === "]" || char === "}") { depth -= 1; if (depth < 2) current = undefined; }
+    if (char === "]" || char === "}") { depth -= 1; if (depth < 3) prefix = ""; if (depth < 2) current = undefined; }
   }
   return tables;
+}
+/**
+ * Read TOML line by line: `onHeader` gets each table header (its dotted key, and whether it is a `[[header]]`), `onValue`
+ * each key with its value as written, an array or inline table joined over its lines. Text in a multi-line string is not
+ * taken for either.
+ */
+function scanToml(source: string, onHeader: (header: string, array: boolean) => void, onValue: (key: string, text: string) => void): void {
+  let pending: { key: string; text: string; depth: number } | undefined;
+  const state: TomlState = { multiline: "" };
+  for (const line of source.split(/\r?\n/)) {
+    const inString = !!state.multiline;
+    const { code, depth } = tomlLine(line, state);
+    if (pending) {
+      pending.text += `\n${code}`;
+      pending.depth += depth;
+      if (pending.depth <= 0 && !state.multiline) { onValue(pending.key, pending.text); pending = undefined; }
+      continue;
+    }
+    if (inString) continue;
+    const trimmed = code.trim();
+    if (trimmed.startsWith("[")) {
+      onHeader(tomlHeader(trimmed), /^\[\s*\[/.test(trimmed));
+      continue;
+    }
+    const pair = /^([A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')[ \t]*=[ \t]*(.*)$/.exec(trimmed);
+    if (!pair) continue;
+    const key = tomlKey(pair[1]!);
+    const opened = tomlLine(pair[2]!, { multiline: "" }).depth;
+    if (opened > 0 || state.multiline) pending = { key, text: pair[2]!, depth: opened };
+    else onValue(key, pair[2]!);
+  }
 }
 /**
  * uv.lock: `[[package]]` tables, where `source` is an inline table (`{ registry = "..." }`, or `editable`, `virtual`,
@@ -573,7 +612,6 @@ export function parseUvLock(source: string): Component[] {
   const packages: UvPackage[] = [];
   let current: UvPackage | undefined;
   let section = "";
-  let pending: { key: string; text: string; depth: number } | undefined;
   const value = (key: string, text: string): void => {
     if (!current) return;
     if (section) {
@@ -592,32 +630,11 @@ export function parseUvLock(source: string): Component[] {
       for (const file of tomlInlineTables(key === "sdist" ? `[${text}]` : text)) { current.files += 1; current.hash = file.hash; }
     }
   };
-  const state: TomlState = { multiline: "" };
-  for (const line of source.split(/\r?\n/)) {
-    const inString = !!state.multiline;
-    const { code, depth } = tomlLine(line, state);
-    if (pending) {
-      pending.text += `\n${code}`;
-      pending.depth += depth;
-      if (pending.depth <= 0 && !state.multiline) { value(pending.key, pending.text); pending = undefined; }
-      continue;
-    }
-    if (inString) continue;
-    const trimmed = code.trim();
-    if (trimmed.startsWith("[")) {
-      const header = tomlHeader(trimmed);
-      if (/^\[\s*\[/.test(trimmed) && header === "package") { current = { deps: [], files: 0 }; packages.push(current); section = ""; continue; }
-      section = header;
-      if (!section.startsWith("package.")) current = undefined;
-      continue;
-    }
-    const pair = /^([A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')[ \t]*=[ \t]*(.*)$/.exec(trimmed);
-    if (!pair) continue;
-    const key = tomlKey(pair[1]!);
-    const opened = tomlLine(pair[2]!, { multiline: "" }).depth;
-    if (opened > 0 || state.multiline) pending = { key, text: pair[2]!, depth: opened };
-    else value(key, pair[2]!);
-  }
+  scanToml(source, (header, array) => {
+    if (array && header === "package") { current = { deps: [], files: 0 }; packages.push(current); section = ""; return; }
+    section = header;
+    if (!section.startsWith("package.")) current = undefined;
+  }, value);
   const normalise = (name: string) => name.toLowerCase().replace(/[-_.]+/g, "-");
   const locked = packages.filter((item): item is UvPackage & { name: string; version: string } => !!item.name && !!item.version);
   // name -> versions, and name@version -> how many packages (two indexes can each supply the same version).
@@ -639,6 +656,95 @@ export function parseUvLock(source: string): Component[] {
     const local: Component["local"] = item.kind === undefined ? undefined : item.kind === "registry" ? (PYPI_INDEX.test(item.index ?? "") ? undefined : "private-registry") : "workspace";
     const only = item.files === 1 ? /^sha256:([0-9a-fA-F]{64})$/.exec(item.hash ?? "") : null;
     return { ecosystem: "pypi" as const, name: item.name, version: item.version, ...(local ? { local } : {}), ...(only ? { hashes: hexHash("SHA-256", only[1]) } : {}), dependsOn: [...dependsOn.values()] };
+  });
+}
+
+const pypiName = (name: string): string => name.toLowerCase().replace(/[-_.]+/g, "-");
+/** Hosts PyPI serves its files from. */
+const PYPI_HOSTS = ["files.pythonhosted.org", "pypi.org"];
+/**
+ * pylock.toml (PEP 751), the lockfile `pip lock`, `uv export` and `pdm export` write. A package's files are inline tables
+ * (uv, PDM) or `[[packages.wheels]]` tables of their own (pip). A package from another index is marked `private-registry`:
+ * by its `index`, or by where its files are when the tool left `index` out. One from a repository, archive URL or folder is
+ * `workspace`. `dependencies` is optional and most tools omit it, so edges are reported only when the file has some. As for
+ * uv.lock, a hash is reported only for a package with exactly one file, and one with no `version` is left out.
+ */
+export function parsePylock(source: string): Component[] {
+  interface PylockPackage { name?: string; version?: string; index?: string; direct?: boolean; deps: Array<Record<string, string>>; files: Array<Record<string, string>> }
+  const packages: PylockPackage[] = [];
+  let current: PylockPackage | undefined;
+  let section = "";
+  // One string value, or an inline table's strings, read as the only entry of an array.
+  const one = (text: string, nested?: string): Record<string, string> => tomlInlineTables(`[${text}]`, nested)[0] ?? {};
+  const string = (text: string): string => one(`{ value = ${text} }`).value ?? "";
+  scanToml(source, (header, array) => {
+    if (array && header === "packages") { current = { deps: [], files: [] }; packages.push(current); section = ""; return; }
+    section = header;
+    if (!header.startsWith("packages.")) current = undefined;
+    if (!current) return;
+    if (header === "packages.dependencies") current.deps.push({});
+    else if (header === "packages.wheels" || header === "packages.sdist") current.files.push({});
+    else if (header === "packages.vcs" || header === "packages.directory" || header === "packages.archive") current.direct = true;
+  }, (key, text) => {
+    if (!current) return;
+    const dep = current.deps.at(-1);
+    const file = current.files.at(-1);
+    if (section === "") {
+      if (key === "name" || key === "version" || key === "index") current[key] = string(text);
+      else if (key === "dependencies") current.deps.push(...tomlInlineTables(text));
+      else if (key === "wheels") current.files.push(...tomlInlineTables(text, "hashes"));
+      else if (key === "sdist") current.files.push(one(text, "hashes"));
+      else if (key === "vcs" || key === "directory" || key === "archive") current.direct = true;
+    } else if (section === "packages.dependencies" && dep) dep[key] = string(text);
+    else if ((section === "packages.wheels" || section === "packages.sdist") && file) Object.assign(file, key === "hashes" ? one(`{ hashes = ${text} }`, "hashes") : { [key]: string(text) });
+    else if ((section === "packages.wheels.hashes" || section === "packages.sdist.hashes") && file) file[`hashes.${key}`] = string(text);
+  });
+  const locked = packages.filter((item): item is PylockPackage & { name: string; version: string } => !!item.name && !!item.version);
+  // By name, and by name and version: a dependency gives a version when more than one is locked.
+  const targets = new Map<string, Array<{ name: string; version: string }>>();
+  for (const item of locked) {
+    for (const key of [pypiName(item.name), `${pypiName(item.name)}@${item.version}`]) { const list = targets.get(key); if (list) list.push(item); else targets.set(key, [item]); }
+  }
+  const hasGraph = locked.some(item => item.deps.length);
+  return locked.map(item => {
+    const dependsOn = item.deps.flatMap(dep => {
+      const candidates = targets.get(`${pypiName(dep.name ?? "")}${dep.version ? `@${dep.version}` : ""}`) ?? [];
+      return candidates.length === 1 ? [{ name: candidates[0]!.name, version: candidates[0]!.version }] : [];
+    });
+    const elsewhere = item.index ? !PYPI_INDEX.test(item.index) : item.files.some(file => file.url && !isPublicUrl(file.url, PYPI_HOSTS));
+    const local: Component["local"] = item.direct ? "workspace" : elsewhere ? "private-registry" : undefined;
+    const hashes = item.files.length === 1 ? hexHash("SHA-256", item.files[0]!["hashes.sha256"]) : [];
+    return { ecosystem: "pypi" as const, name: item.name, version: item.version, ...(local ? { local } : {}), ...(hashes.length ? { hashes } : {}), ...(hasGraph ? { dependsOn } : {}) };
+  });
+}
+
+/**
+ * pdm.lock: `[[package]]` tables like Poetry's, with `dependencies` an array of requirement strings. PDM locks a package
+ * asked for with extras (`requests[socks]`) as a second table of the same name and version, so the two are merged. A package
+ * from a repository, URL or path is marked `workspace`; PDM does not record which index the others came from, nor which of
+ * its `groups` are for development.
+ */
+export function parsePdmLock(source: string): Component[] {
+  const merged = new Map<string, { table: PackageTable; deps: Set<string> }>();
+  const byName = new Map<string, Array<{ name: string; version: string }>>();
+  for (const table of parsePackageTables(source)) {
+    const name = pypiName(table.fields.name!);
+    const id = `${name}@${table.fields.version}`;
+    let entry = merged.get(id);
+    if (!entry) {
+      entry = { table, deps: new Set() };
+      merged.set(id, entry);
+      const target = { name: table.fields.name!, version: table.fields.version! };
+      const list = byName.get(name);
+      if (list) list.push(target); else byName.set(name, [target]);
+    }
+    for (const requirement of table.dependencies) { const dep = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(requirement); if (dep && pypiName(dep[1]!) !== name) entry.deps.add(pypiName(dep[1]!)); }
+  }
+  return [...merged.values()].map(({ table, deps }) => {
+    const { name, version, git, path, url } = table.fields;
+    const dependsOn = [...deps].flatMap(dep => { const candidates = byName.get(dep) ?? []; return candidates.length === 1 ? candidates : []; });
+    const only = table.files.length === 1 ? /^sha256:([0-9a-fA-F]{64})$/.exec(table.files[0]!) : null;
+    return { ecosystem: "pypi" as const, name: name!, version: version!, ...(git || path || url ? { local: "workspace" as const } : {}), ...(only ? { hashes: hexHash("SHA-256", only[1]) } : {}), dependsOn };
   });
 }
 
@@ -839,6 +945,8 @@ export const LOCKFILES: ReadonlyArray<{ file: string; label: string; parse: (sou
   { file: "go.mod", label: "Go", parse: parseGoMod },
   { file: "poetry.lock", label: "Poetry", parse: parsePoetryLock },
   { file: "uv.lock", label: "uv", parse: parseUvLock },
+  { file: "pylock.toml", label: "pylock.toml", parse: parsePylock },
+  { file: "pdm.lock", label: "PDM", parse: parsePdmLock },
   { file: "Pipfile.lock", label: "Pipenv", parse: parsePipfileLock },
   { file: "requirements.txt", label: "pip (pinned)", parse: parseRequirements },
   { file: "Gemfile.lock", label: "Bundler", parse: parseGemfileLock },
@@ -848,3 +956,6 @@ export const LOCKFILES: ReadonlyArray<{ file: string; label: string; parse: (sou
   { file: "pubspec.lock", label: "Dart/Flutter", parse: parsePubspecLock },
   { file: "mix.lock", label: "Mix", parse: parseMixLock },
 ];
+/** The reader for a file name. PEP 751 also allows `pylock.<name>.toml`, for a project with several locks. */
+export const lockfileReader = (name: string): (typeof LOCKFILES)[number] | undefined =>
+  LOCKFILES.find(lock => lock.file === (/^pylock\.[^.]+\.toml$/.test(name) ? "pylock.toml" : name));

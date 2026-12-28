@@ -6,7 +6,7 @@ import { readFileSync, statSync } from "node:fs";
 import { basename, join, relative, resolve, sep } from "node:path";
 import type { Command } from "commander";
 import { parseDocument } from "yaml";
-import { checkBomLicenses, classifyLicense, generateSbom, licensesToSarif, LOCKFILES, mergePolicies, packageUrl, policyFromDocument, PRESET_NAMES, validatePolicy, type ComponentVerdict, type LicensePolicy, type LicenseReport, type PresetName, type UnknownMode } from "@0/engine";
+import { checkBomLicenses, classifyLicense, generateSbom, licensesToSarif, lockfileReader, LOCKFILES, mergePolicies, packageUrl, policyFromDocument, PRESET_NAMES, validatePolicy, type ComponentVerdict, type LicensePolicy, type LicenseReport, type PresetName, type UnknownMode } from "@0/engine";
 import { VERSION } from "@0/engine/shared";
 import type { SbomDeps } from "./sbom.js";
 import { finishWithError, UsageError } from "./output.js";
@@ -55,7 +55,7 @@ export function buildPolicy(options: LicensesOptions): LicensePolicy {
 }
 
 const ECOSYSTEM_OF_PURL: Record<string, string[]> = {
-  npm: ["npm", "pnpm", "yarn"], cargo: ["Cargo"], golang: ["Go"], pypi: ["Poetry", "Pipenv", "pip (pinned)"], gem: ["Bundler"],
+  npm: ["npm", "pnpm", "yarn"], cargo: ["Cargo"], golang: ["Go"], pypi: ["Poetry", "uv", "pylock.toml", "PDM", "Pipenv", "pip (pinned)"], gem: ["Bundler"],
   composer: ["Composer"], nuget: ["NuGet"], maven: ["Gradle"], pub: ["Dart/Flutter"], hex: ["Mix"],
 };
 
@@ -84,7 +84,7 @@ function loadSource(input: string, deps: SbomDeps): Source {
   // Point each component at the lockfile that lists it: the first, in path order, whose own parse contains its package URL.
   const purls = new Map<string, Set<string>>();
   for (const lock of result.lockfiles) {
-    const reader = LOCKFILES.find(candidate => candidate.file === basename(lock.path));
+    const reader = lockfileReader(basename(lock.path));
     if (!reader) continue;
     try { purls.set(lock.path, new Set(reader.parse(readFileSync(join(target, lock.path), "utf8")).map(packageUrl))); } catch { /* the SBOM already has what it could read */ }
   }

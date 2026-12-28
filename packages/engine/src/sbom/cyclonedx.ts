@@ -5,7 +5,7 @@ import { detectAi, type AiComponent, type AiService } from "./ai.js";
 import { openRegular } from "./ai-files.js";
 import { parseGradleBuild, parseVersionCatalog } from "./gradle.js";
 import { analyzeMaven, type Unresolved } from "./maven.js";
-import { LOCKFILES, type Component, type Hash } from "./parsers.js";
+import { lockfileReader, type Component, type Hash } from "./parsers.js";
 import { SPDX_LICENSE_IDS } from "./spdx-ids.js";
 
 const MAX_LOCKFILE_BYTES = 64 * 1024 * 1024;
@@ -172,7 +172,7 @@ function mergeFacts(into: Component, from: Component): void {
 export function generateSbom(folder: string, options: { name?: string; toolVersion: string; now?: Date; ai?: boolean; resolved?: Component[] }): SbomResult {
   const files = listFiles(folder);
   const locks: Found[] = [];
-  for (const file of files) { const lock = LOCKFILES.find(candidate => candidate.file === basename(file.path)); if (lock) locks.push({ path: file.path, label: lock.label, parse: lock.parse }); }
+  for (const file of files) { const lock = lockfileReader(basename(file.path)); if (lock) locks.push({ path: file.path, label: lock.label, parse: lock.parse }); }
   // A pinned requirements.txt next to a lock that already covers the same ecosystem adds noise, not facts.
   const byPurl = new Map<string, { component: Component; purl: string; source: string }>();
   const refs = new Map<string, string>();  // "ecosystem:name@version" -> purl, to turn a lockfile's edges into bom-refs
